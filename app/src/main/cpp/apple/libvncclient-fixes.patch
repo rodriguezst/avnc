@@ -1,0 +1,67 @@
+--- a/tls_openssl.c
++++ b/tls_openssl.c
+@@ -526,6 +526,7 @@
+   } while( n != 1 );
+ 
+   X509_VERIFY_PARAM_free(param);
++  SSL_CTX_free(ssl_ctx); /* SSL_new retains its own reference. */
+   return ssl;
+ 
+ error_free_ssl:
+--- a/crypto_openssl.c
++++ b/crypto_openssl.c
+@@ -256,7 +256,10 @@
+     if(!DH_set0_key(dh, NULL, BN_bin2bn(priv, keylen, NULL)))
+ 	goto out;
+ #endif
+-    int shared_len = DH_compute_key(shared_out, BN_bin2bn(pub, keylen, NULL), dh);
++    BIGNUM *peer = BN_bin2bn(pub, keylen, NULL);
++    if (!peer) goto out;
++    int shared_len = DH_compute_key(shared_out, peer, dh);
++    BN_free(peer);
+     if(shared_len == -1)
+         goto out;
+ 
+--- a/zrle.c
++++ b/zrle.c
+@@ -223,15 +223,20 @@
+ 	return TRUE;
+ }
+ 
+-#if REALBPP!=BPP && defined(UNCOMP) && UNCOMP!=0
+-#if UNCOMP>0
+-#define UncompressCPixel(pointer) ((*(CARDBPP*)pointer)>>UNCOMP)
++// Wire pixels follow a one-byte tile header and can be unaligned.
++// In particular an RGB24 pixel occupies only three bytes, even at tile end.
++#define UncompressCPixel CONCAT2E(HandleZRLETile,ReadPixel)
++static inline CARDBPP UncompressCPixel(const uint8_t *pointer) {
++    CARDBPP value = 0;
++    memcpy(&value, pointer, REALBPP == 24 ? 3 : sizeof(value));
++#if defined(UNCOMP) && UNCOMP > 0
++    return value >> UNCOMP;
++#elif defined(UNCOMP) && UNCOMP < 0
++    return value << (-UNCOMP);
+ #else
+-#define UncompressCPixel(pointer) ((*(CARDBPP*)pointer)<<(-(UNCOMP)))
+-#endif
+-#else
+-#define UncompressCPixel(pointer) (*(CARDBPP*)pointer)
++    return value;
+ #endif
++}
+ 
+ static int HandleZRLETile(rfbClient* client,
+ 		uint8_t* buffer,size_t buffer_length,
+@@ -284,10 +289,9 @@
+ 		}
+ 		else if( type == 1 ) /* solid */
+ 		{
+-			CARDBPP color = UncompressCPixel(buffer);
+-
+-			if(1+REALBPP/8>buffer_length)
++			if (1 + (REALBPP == 24 ? 3 : sizeof(CARDBPP)) > buffer_length)
+ 				return -4;
++			CARDBPP color = UncompressCPixel(buffer);
+ 				
+ 			client->GotFillRect(client, x, y, w, h, color);
+ 

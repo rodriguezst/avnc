@@ -1,0 +1,2 @@
+# Preserve context lines from the pinned LibVNCClient sources.
+*.patch text eol=lf -whitespace

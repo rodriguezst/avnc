@@ -1,0 +1,380 @@
+--- a/rfbclient.c
++++ b/rfbclient.c
+@@ -36,6 +36,7 @@
+ #endif
+ #include <errno.h>
+ #include <rfb/rfbclient.h>
++#include "apple.h"
+ #ifdef WIN32
+ #undef socklen_t
+ #endif
+@@ -442,6 +443,13 @@
+       break;
+     case rfbVncAuthFailed:
+       errno = EACCES;
++      /* Apple's SecurityResult can omit the optional reason and keep
++         the connection open. The result alone is definitive. */
++      if (client->serverMajor == 3 && client->serverMinor == 889) {
++        rfbClientErr("Apple: authentication rejected\n");
++        errno = EACCES;
++        return FALSE;
++      }
+       if (client->major==3 && client->minor>7)
+       {
+         /* we have an error following */
+@@ -485,11 +493,21 @@
+     }
+ 
+     rfbClientLog("We have %d security types to read\n", count);
++    if (!subAuth && client->minor == 889) {
++        if (!ReadFromRFBServer(client, (char *)tAuth, count)) return FALSE;
++        int selected = appleSelect(client, tAuth, count);
++        if (selected) {
++            *result = selected;
++            /* Type 33 requires the selection and RSA1 request in one write. */
++            return TRUE;
++        }
++    }
+     authScheme=0;
+     /* now, we have a list of available security types to read ( uint8_t[] ) */
+     for (loop=0;loop<count;loop++)
+     {
+-        if (!ReadFromRFBServer(client, (char *)&tAuth[loop], 1)) return FALSE;
++        if ((subAuth || client->minor != 889) &&
++            !ReadFromRFBServer(client, (char *)&tAuth[loop], 1)) return FALSE;
+         rfbClientLog("%d) Received security type %d\n", loop, tAuth[loop]);
+ 
+ 		switch (tAuth[loop]) {
+@@ -993,6 +1011,9 @@
+ 
+   client->serverMajor = major;
+   client->serverMinor = minor;
++  unsigned int savedTimeout = client->readTimeout;
++  if (major == 3 && minor == 889 && (!savedTimeout || savedTimeout > 15))
++    client->readTimeout = 15;
+   rfbClientLog("Received protocol version %d.%d\n", major, minor);
+ 
+   DefaultSupportedMessages(client);
+@@ -1036,6 +1057,9 @@
+   rfbClientLog("VNC server supports protocol version %d.%d (viewer %d.%d)\n",
+ 	  major, minor, rfbProtocolMajorVersion, rfbProtocolMinorVersion);
+ 
++  if (major == 3 && minor == 889 && appleVersion(client))
++    client->minor = 889;
++
+   sprintf(pv,rfbProtocolVersionFormat,client->major,client->minor);
+ 
+   if (!WriteToRFBServer(client, pv, sz_rfbProtocolVersionMsg)) return FALSE;
+@@ -1050,10 +1074,18 @@
+   {
+     if (!ReadFromRFBServer(client, (char *)&authScheme, 4)) return FALSE;
+     authScheme = rfbClientSwap32IfLE(authScheme);
++    /* RFB 3.3 lacks a list. A server cannot override a forced profile. */
++    if (authScheme == APPLE_MAC || authScheme == APPLE_SRP || avncRequireTLS(client) ||
++        (client->clientAuthSchemes && client->clientAuthSchemes[0] != authScheme)) {
++      errno = EACCES;
++      return FALSE;
++    }
+   }
+   
+   rfbClientLog("Selected Security Scheme %d\n", authScheme);
+   client->authScheme = authScheme;
++  if (client->serverMajor == 3 && client->serverMinor == 889)
++    rfbClientLog("Apple: selected security type %u\n", authScheme);
+   
+   switch (authScheme) {
+ 
+@@ -1088,6 +1120,11 @@
+     if (!HandleMSLogonAuth(client)) return FALSE;
+     break;
+ 
++  case APPLE_MAC:
++  case APPLE_SRP:
++    if (!appleAuthenticate(client) || !rfbHandleAuthResult(client)) return FALSE;
++    break;
++
+   case rfbARD:
+     if (!HandleARDAuth(client)) return FALSE;
+     break;
+@@ -1133,6 +1170,10 @@
+ 
+   case rfbVeNCrypt:
+     if (!HandleVeNCryptAuth(client)) return FALSE;
++    if (avncRequireTLS(client) && !client->tlsSession) {
++      errno = EACCES;
++      return FALSE;
++    }
+ 
+     switch (client->subAuthScheme) {
+       /*
+@@ -1207,7 +1248,12 @@
+     return FALSE;
+   }
+ 
++  if (avncRequireTLS(client) && !client->tlsSession) {
++    errno = EACCES;
++    return FALSE;
++  }
+   ci.shared = (client->appData.shareDesktop ? 1 : 0);
++  if (appleActive(client)) ci.shared |= 0x80;
+ 
+   if (!WriteToRFBServer(client,  (char *)&ci, sz_rfbClientInitMsg)) return FALSE;
+ 
+@@ -1235,6 +1281,7 @@
+   if (!ReadFromRFBServer(client, client->desktopName, client->si.nameLength)) return FALSE;
+ 
+   client->desktopName[client->si.nameLength] = 0;
++  if (appleActive(client) && !appleServerInit(client)) return FALSE;
+ 
+   rfbClientLog("Desktop name \"%s\"\n",client->desktopName);
+ 
+@@ -1243,6 +1290,7 @@
+ 
+   rfbClientLog("VNC server default format:\n");
+   PrintPixelFormat(&client->si.format);
++  client->readTimeout = savedTimeout;
+ 
+   return TRUE;
+ }
+@@ -1461,6 +1509,9 @@
+        encs[se->nEncodings++] = rfbClientSwap32IfLE(rfbEncodingExtendedClipboard);
+ #endif
+ 
++  if (appleActive(client) && se->nEncodings < MAX_ENCODINGS)
++    encs[se->nEncodings++] = rfbClientSwap32IfLE((uint32_t)-267);
++
+   /* client extensions */
+   for(e = rfbClientExtensions; e; e = e->next)
+     if(e->encodings) {
+@@ -1672,6 +1723,7 @@
+ SendPointerEvent(rfbClient* client,int x, int y, int buttonMask)
+ {
+   rfbPointerEventMsg pe;
++  if (appleActive(client)) return applePointer(client, x, y, buttonMask);
+ 
+   if (!SupportsClient2Server(client, rfbPointerEvent)) return TRUE;
+ 
+@@ -1737,8 +1789,7 @@
+     screen.width = rfbClientSwap16IfLE(width);
+     screen.height = rfbClientSwap16IfLE(height);
+ 
+-    if (!WriteToRFBServer(client, (char *)&sdm, sz_rfbSetDesktopSizeMsg)) return FALSE;
+-    if (!WriteToRFBServer(client, (char *)&screen, sz_rfbExtDesktopScreen)) return FALSE;
++    if (!avncWritePair(client, &sdm, sz_rfbSetDesktopSizeMsg, &screen, sz_rfbExtDesktopScreen)) return FALSE;
+ 
+     client->screen.width = screen.width;
+     client->screen.height = screen.height;
+@@ -1762,6 +1813,7 @@
+ SendKeyEvent(rfbClient* client, uint32_t key, rfbBool down)
+ {
+   rfbKeyEventMsg ke;
++  if (appleActive(client)) return appleKey(client, key, down);
+ 
+   if (!SupportsClient2Server(client, rfbKeyEvent)) return TRUE;
+ 
+@@ -1781,6 +1833,7 @@
+ SendExtendedKeyEvent(rfbClient* client, uint32_t keysym, uint32_t keycode, rfbBool down)
+ {
+   rfbQemuExtendedKeyEventMsg ke;
++  if (appleActive(client)) return FALSE; /* Use SendKeyEvent. */
+ 
+   /* FIXME: rfbQemuEvent also covers audio events, but this model for checking
+    * for supported messages is somewhat limited, so I'll leave this as is for
+@@ -1815,8 +1868,7 @@
+                                                 | rfbExtendedClipboard_Text); /*text and notify*/
+   cct.type = rfbClientCutText;
+   cct.length = rfbClientSwap32IfLE(-((uint32_t)sizeof(be_flags)));/*flag*/
+-  rfbBool ret = WriteToRFBServer(client, (char *)&cct, sz_rfbClientCutTextMsg)
+-                && WriteToRFBServer(client, (char *)&be_flags, sizeof(be_flags));
++  rfbBool ret = avncWritePair(client, &cct, sz_rfbClientCutTextMsg, &be_flags, sizeof(be_flags));
+   return ret;
+ }
+ 
+@@ -1827,8 +1879,7 @@
+   const uint32_t be_flags = rfbClientSwap32IfLE(rfbExtendedClipboard_Text|rfbExtendedClipboard_Request);
+   cct.type = rfbClientCutText;
+   cct.length = rfbClientSwap32IfLE(-((uint32_t)sizeof(be_flags)));/*flag*/
+-  rfbBool ret = WriteToRFBServer(client, (char *)&cct, sz_rfbClientCutTextMsg)
+-                && WriteToRFBServer(client, (char *)&be_flags, sizeof(be_flags));
++  rfbBool ret = avncWritePair(client, &cct, sz_rfbClientCutTextMsg, &be_flags, sizeof(be_flags));
+   return ret;
+ }
+ 
+@@ -1912,8 +1963,7 @@
+   cct.type = rfbClientCutText;
+   cct.length = rfbClientSwap32IfLE(-(sizeof(be_flags) + csz));/*flag, compressed*/
+   rfbBool ret = sendExtClientCutTextNotify(client)
+-                && WriteToRFBServer(client, (char *)&cct, sz_rfbClientCutTextMsg)
+-                && WriteToRFBServer(client, (char *)cbuf, sizeof(be_flags) + csz);
++                && avncWritePair(client, &cct, sz_rfbClientCutTextMsg, cbuf, sizeof(be_flags) + csz);
+   free(buf);
+   free(cbuf);
+   return ret;
+@@ -1933,9 +1983,8 @@
+ 
+   memset(&cct, 0, sizeof(cct));
+   cct.type = rfbClientCutText;
+-  cct.length = rfbClientSwap32IfLE(len);
+-  return  (WriteToRFBServer(client, (char *)&cct, sz_rfbClientCutTextMsg) &&
+-	   WriteToRFBServer(client, str, len));
++  cct.length = rfbClientSwap32IfLE((uint32_t)len);
++  return avncWritePair(client, &cct, sz_rfbClientCutTextMsg, str, len);
+ }
+ 
+ rfbBool
+@@ -2085,6 +2134,9 @@
+   if (!ReadFromRFBServer(client, (char *)&msg, 1))
+     return FALSE;
+ 
++  if (appleActive(client) && msg.type == 0x14)
++    return appleStateChange(client);
++
+   switch (msg.type) {
+ 
+   case rfbSetColourMapEntries:
+@@ -2134,6 +2186,11 @@
+ 	return FALSE;
+ 
+       rect.encoding = rfbClientSwap32IfLE(rect.encoding);
++      if (appleActive(client) && (rect.encoding == (uint32_t)-267 ||
++          rect.encoding == 1103 || rect.encoding == (uint32_t)-301)) {
++        if (!appleTransition(client, (int32_t)rect.encoding)) return FALSE;
++        continue;
++      }
+       if (rect.encoding == rfbEncodingLastRect)
+ 	break;
+ 
+@@ -2592,9 +2649,13 @@
+       /* Now we may discard "soft cursor locks". */
+       client->SoftCursorUnlockScreen(client);
+ 
++      if (appleActive(client) && rect.r.w && rect.r.h &&
++          rect.encoding != rfbEncodingCopyRect && rect.encoding != rfbEncodingQemuExtendedKeyEvent)
++        appleDecodedRect(client, rect.encoding, rect.r.x, rect.r.y, rect.r.w, rect.r.h);
+       client->GotFrameBufferUpdate(client, rect.r.x, rect.r.y, rect.r.w, rect.r.h);
+     }
+ 
++    if (appleActive(client)) appleFinishedUpdate(client);
+     if (!SendIncrementalFramebufferUpdateRequest(client))
+       return FALSE;
+ 
+--- a/sockets.c
++++ b/sockets.c
+@@ -37,6 +37,7 @@
+ #include <fcntl.h>
+ #include <assert.h>
+ #include <rfb/rfbclient.h>
++#include "apple.h"
+ #include "sockets.h"
+ #include "tls.h"
+ #include "sasl.h"
+@@ -59,8 +60,10 @@
+  *    events are processed, as there is no XtAppMainLoop in the program.
+  */
+ 
++static int waitForSocket(rfbClient*, unsigned int);
++
+ rfbBool
+-ReadFromRFBServer(rfbClient* client, char *out, unsigned int n)
++avncRawRead(rfbClient* client, char *out, unsigned int n)
+ {
+   const int USECS_WAIT_PER_RETRY = 100000;
+   int retries = 0;
+@@ -163,7 +166,7 @@
+ 	    /* TODO:
+ 	       ProcessXtEvents();
+ 	    */
+-	    WaitForMessage(client, USECS_WAIT_PER_RETRY);
++	    waitForSocket(client, USECS_WAIT_PER_RETRY);
+ 	    i = 0;
+ 	  } else {
+ 	    rfbClientErr("ReadFromRFBServer: read() failed: (%d: %s)\n",errno,strerror(errno));
+@@ -214,7 +217,7 @@
+ 	    /* TODO:
+ 	       ProcessXtEvents();
+ 	    */
+-	    WaitForMessage(client, USECS_WAIT_PER_RETRY);
++	    waitForSocket(client, USECS_WAIT_PER_RETRY);
+ 	    i = 0;
+ 	  } else {
+ 	    rfbClientErr("ReadFromRFBServer: read() failed: %d (%s)\n",errno,strerror(errno));
+@@ -251,7 +254,7 @@
+  */
+ 
+ rfbBool
+-WriteToRFBServer(rfbClient* client, const char *buf, unsigned int n)
++avncRawWrite(rfbClient* client, const char *buf, unsigned int n)
+ {
+   fd_set fds;
+   int i = 0;
+@@ -860,6 +863,12 @@
+ 
+ int WaitForMessage(rfbClient* client,unsigned int usecs)
+ {
++  if (client->buffered > 0 || appleBuffered(client)) return 1;
++  return waitForSocket(client, usecs);
++}
++
++static int waitForSocket(rfbClient* client,unsigned int usecs)
++{
+   fd_set fds;
+   struct timeval timeout;
+   int num;
+@@ -868,10 +877,6 @@
+     /* playing back vncrec file */
+     return 1;
+ 
+-  /* Check if we have buffered data available */
+-  if (client->buffered > 0) {
+-    return 1;
+-  }
+ 
+   timeout.tv_sec=(usecs/1000000);
+   timeout.tv_usec=(usecs%1000000);
+--- a/vncviewer.c
++++ b/vncviewer.c
+@@ -38,6 +38,7 @@
+ #include <string.h>
+ #include <time.h>
+ #include <rfb/rfbclient.h>
++#include "apple.h"
+ #include "tls.h"
+ #if defined(LIBVNCSERVER_HAVE_LIBZ) && defined(LIBVNCSERVER_HAVE_LIBJPEG)
+ #include "turbojpeg.h"
+@@ -474,7 +475,7 @@
+       return FALSE;
+   }
+ 
+-  return TRUE;
++  return appleConfirmSession(client);
+ }
+ 
+ rfbBool rfbInitClient(rfbClient* client,int* argc,char** argv) {
+@@ -571,6 +572,7 @@
+   free(client->ultra_buffer);
+   free(client->raw_buffer);
+ 
++  appleCleanup(client);
+   FreeTLS(client);
+ 
+   while (client->clientData) {
+--- a/tls_openssl.c
++++ b/tls_openssl.c
+@@ -20,6 +20,7 @@
+ 
+ #include <stdio.h>
+ #include <rfb/rfbclient.h>
++#include "apple.h"
+ #include <errno.h>
+ 
+ #include <openssl/err.h>
+@@ -620,6 +621,9 @@
+         if (!ReadFromRFBServer(client, (char *)&tAuth[loop], 4)) return FALSE;
+         t=rfbClientSwap32IfLE(tAuth[loop]);
+         rfbClientLog("%d) Received security type %d\n", loop, t);
++        if (avncRequireTLS(client) &&
++            (t == rfbNoAuth || t == rfbVncAuth || t == rfbVeNCryptPlain))
++            continue;
+         if (t==rfbNoAuth ||
+             t==rfbVncAuth ||
+             t==rfbVeNCryptPlain ||
