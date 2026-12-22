@@ -22,6 +22,7 @@
 - Clipboard Sync with server
 - `vnc://` URI support
 - TLS support (AnonTLS, VeNCrypt)
+- [Apple Screen Sharing](app/src/main/cpp/apple/README.md) with Mac Authentication (33) and Apple SRP (36)
 - Tight encoding support
 
 
