@@ -46,6 +46,7 @@ class VncClient(private val observer: Observer) {
     interface Observer {
         fun getVncPassword(): String
         fun getVncCredentials(): UserCredential
+        fun verifyAppleKey(der: ByteArray): Boolean = false
         fun verifyVncServerCertificate(certificate: X509Certificate): Boolean
         fun onCutTextReceived(text: String)
         fun onFramebufferUpdated()
@@ -123,12 +124,16 @@ class VncClient(private val observer: Observer) {
     /**
      * Setup different properties for this client.
      *
-     * @param securityType RFB security type to use.
+     * @param securityType Profile security choice, including local policies defined in apple.h.
      */
-    fun configure(securityType: Int, useLocalCursor: Boolean, imageQuality: Int, useRawEncoding: Boolean) {
+    fun configure(securityType: Int, useLocalCursor: Boolean, imageQuality: Int, useRawEncoding: Boolean,
+                  preferAppleAccount: Boolean = false) {
         stateLock.read {
             if (!connected && !destroyed) {
-                nativeConfigure(nativePtr, securityType, useLocalCursor, imageQuality, useRawEncoding)
+                check(nativeConfigure(nativePtr, securityType, useLocalCursor, imageQuality,
+                                      useRawEncoding, preferAppleAccount)) {
+                    "Could not configure VNC security"
+                }
             }
         }
     }
@@ -171,6 +176,20 @@ class VncClient(private val observer: Observer) {
             connected = false
             throw IOException(nativeGetLastErrorStr())
         }
+    }
+
+    // 0 proceeds normally, -1 waits for pixels or a refresh, a positive
+    // value is the negotiated Apple login type on a still-black display.
+    internal fun startupDisplay(): Int = stateLock.read {
+        if (connected) nativeStartupDisplay(nativePtr) else 0
+    }
+
+    // Mirrors apple.h. This is the current RFB protection, independent of any SSH tunnel.
+    enum class Protection { None, AppleLogin, AppleKeyboard, AppleInput, Full, AppleFull }
+
+    fun protection(): Protection? {
+        ifConnected { return Protection.entries[nativeProtection(nativePtr)] }
+        return null
     }
 
     /**
@@ -345,7 +364,8 @@ class VncClient(private val observer: Observer) {
     }
 
     private external fun nativeClientCreate(): Long
-    private external fun nativeConfigure(clientPtr: Long, securityType: Int, useLocalCursor: Boolean, imageQuality: Int, useRawEncoding: Boolean)
+    private external fun nativeConfigure(clientPtr: Long, securityType: Int, useLocalCursor: Boolean,
+                                         imageQuality: Int, useRawEncoding: Boolean, preferAppleAccount: Boolean): Boolean
     private external fun nativeInit(clientPtr: Long, host: String, port: Int): Boolean
     private external fun nativeSetDest(clientPtr: Long, host: String, port: Int)
     private external fun nativeProcessServerMessage(clientPtr: Long): Boolean
@@ -359,7 +379,8 @@ class VncClient(private val observer: Observer) {
     private external fun nativeGetDesktopName(clientPtr: Long): String
     private external fun nativeGetWidth(clientPtr: Long): Int
     private external fun nativeGetHeight(clientPtr: Long): Int
-    private external fun nativeIsEncrypted(clientPtr: Long): Boolean
+    private external fun nativeStartupDisplay(clientPtr: Long): Int
+    private external fun nativeProtection(clientPtr: Long): Int
     private external fun nativeUploadFrameTexture(clientPtr: Long)
     private external fun nativeUploadCursorTexture(clientPtr: Long)
     private external fun nativeGetLastErrorStr(): String
@@ -370,6 +391,16 @@ class VncClient(private val observer: Observer) {
 
     @Keep
     private fun cbGetCredential() = observer.getVncCredentials()
+
+    @Keep
+    private fun cbGetAppleCredential(): Array<ByteArray>? {
+        val (user, password) = observer.getVncCredentials()
+        if ('\u0000' in user || '\u0000' in password) return null
+        return arrayOf(user.toByteArray(), password.toByteArray())
+    }
+
+    @Keep
+    private fun cbVerifyAppleKey(der: ByteArray) = observer.verifyAppleKey(der)
 
     @Keep
     private fun cbVerifyServerCertificate(der: ByteArray): Boolean {

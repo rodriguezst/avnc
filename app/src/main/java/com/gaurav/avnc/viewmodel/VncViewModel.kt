@@ -35,6 +35,7 @@ import com.gaurav.avnc.util.isTrue
 import com.gaurav.avnc.util.monitor
 import com.gaurav.avnc.util.setClipboardText
 import com.gaurav.avnc.util.trustCertificate
+import com.gaurav.avnc.util.verifyAppleServerKey
 import com.gaurav.avnc.viewmodel.service.SshClient
 import com.gaurav.avnc.vnc.UserCredential
 import com.gaurav.avnc.vnc.VncClient
@@ -455,6 +456,7 @@ class VncViewModel(app: Application) : BaseViewModel(app) {
                 this@VncViewModel.client = vncClient
                 this@VncViewModel.messenger = messenger
                 state.value = State.Connected
+                refreshFrameView()
 
                 rememberLoginInfo()
 
@@ -496,6 +498,14 @@ class VncViewModel(app: Application) : BaseViewModel(app) {
             return getLoginInfo(LoginInfo.Type.VNC_CREDENTIAL).let { UserCredential(it.username, it.password) }
         }
 
+        override fun verifyAppleKey(der: ByteArray): Boolean {
+            return verifyAppleServerKey(app, profile.host, profile.port, der) { fingerprint, changed ->
+                val title = app.getString(if (changed) R.string.apple_key_changed else R.string.apple_key_unknown)
+                val message = app.getString(R.string.apple_key_confirmation, profile.host, fingerprint)
+                confirmationRequest.getResponseFor(Pair(title, message), viewModelScope)
+            }
+        }
+
         override fun verifyVncServerCertificate(certificate: X509Certificate): Boolean {
             if (isCertificateTrusted(app, certificate))
                 return true
@@ -521,6 +531,7 @@ class VncViewModel(app: Application) : BaseViewModel(app) {
         override fun onFramebufferSizeChanged(width: Int, height: Int) {
             launchMain {
                 frameState.setFramebufferSize(width.toFloat(), height.toFloat())
+                refreshFrameView()
             }
         }
 

@@ -33,6 +33,27 @@ class KnownHostsTest {
     }
 
 
+    @Test
+    fun appleKeysAreScopedToTheEndpointAndClearedWithCertificates() {
+        val key = getTestCert().publicKey.encoded
+        fun verify(host: String = "mac", port: Int = 5900, value: ByteArray = key,
+                   confirm: (String, Boolean) -> Boolean) =
+                verifyAppleServerKey(targetContext, host, port, value, confirm)
+
+        Assert.assertFalse(verify { _, _ -> false })
+        Assert.assertTrue(verify { _, changed -> !changed })
+        Assert.assertTrue(verify { _, _ -> error("Known key") })
+        Assert.assertFalse(verify(host = "other") { _, _ -> false })
+        Assert.assertFalse(verify(port = 5901) { _, _ -> false })
+        Assert.assertFalse(verify(value = byteArrayOf(1)) { _, changed ->
+            Assert.assertTrue(changed)
+            false
+        })
+        Assert.assertTrue(verify { _, _ -> error("Rejection must preserve the pin") })
+        Assert.assertTrue(deleteTrustedCertificates(targetContext))
+        Assert.assertFalse(verify { _, _ -> false })
+    }
+
     companion object {
 
         fun getTestCert(): X509Certificate {

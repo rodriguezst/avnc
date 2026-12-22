@@ -10,6 +10,7 @@
 #include <GLES2/gl2.h>
 #include <rfb/rfbclient.h>
 
+#include "apple/apple.h"
 #include "ClientEx.h"
 #include "Utility.h"
 
@@ -99,6 +100,25 @@ static char *onGetPassword(rfbClient *client) {
     return getNativeStrCopy(env, jPassword);
 }
 
+// JNI GetStringUTFChars uses modified UTF-8, which changes non-BMP passwords.
+// Kotlin supplies UTF-8 bytes for the Apple exchanges.
+static char *copyCredentialField(JNIEnv *env, jobjectArray fields, int index) {
+    auto field = (jbyteArray) env->GetObjectArrayElement(fields, index);
+    if (!field) return nullptr;
+    auto length = env->GetArrayLength(field);
+    auto bytes = env->GetByteArrayElements(field, nullptr);
+    if (!bytes) return nullptr;
+    auto copy = (char *) malloc((size_t) length + 1);
+    if (copy) {
+        memcpy(copy, bytes, length);
+        copy[length] = 0;
+    }
+    memset(bytes, 0, length);
+    env->ReleaseByteArrayElements(field, bytes, 0);
+    env->DeleteLocalRef(field);
+    return copy;
+}
+
 static rfbCredential *onGetCredential(rfbClient *client, int credentialType) {
     if (credentialType == rfbCredentialTypeX509) {
         // Return empty credentials here, server certificate will be verified later
@@ -110,6 +130,20 @@ static rfbCredential *onGetCredential(rfbClient *client, int credentialType) {
     auto obj = getManagedClient(client);
     auto env = context.getEnv();
     auto cls = context.managedCls;
+
+    if (client->authScheme == APPLE_MAC || client->authScheme == APPLE_SRP) {
+        auto method = env->GetMethodID(cls, "cbGetAppleCredential", "()[[B");
+        auto fields = (jobjectArray) env->CallObjectMethod(obj, method);
+        if (!fields || env->ExceptionCheck()) return nullptr;
+        auto cred = (rfbCredential *) calloc(1, sizeof(rfbCredential));
+        if (cred) {
+            cred->userCredential.username = copyCredentialField(env, fields, 0);
+            if (!env->ExceptionCheck())
+                cred->userCredential.password = copyCredentialField(env, fields, 1);
+        }
+        env->DeleteLocalRef(fields);
+        return cred;
+    }
 
     //Retrieve credentials
     jmethodID mid = env->GetMethodID(cls, "cbGetCredential",
@@ -147,10 +181,12 @@ static rfbBool onVerifyServerCertificate(rfbClient *client, const unsigned char 
     }
     env->SetByteArrayRegion(bytes, 0, der_len, reinterpret_cast<const jbyte *>(der));
 
-    jmethodID mid = env->GetMethodID(cls, "cbVerifyServerCertificate", "([B)Z");
+    // Type 33 supplies a bare RSA key. Only TLS supplies an X.509 certificate.
+    const char *method = client->authScheme == APPLE_MAC ? "cbVerifyAppleKey" : "cbVerifyServerCertificate";
+    jmethodID mid = env->GetMethodID(cls, method, "([B)Z");
     auto result = env->CallBooleanMethod(obj, mid, bytes);
     env->DeleteLocalRef(bytes);
-    return result ? TRUE : FALSE;
+    return !env->ExceptionCheck() && result ? TRUE : FALSE;
 }
 
 static void onBell(rfbClient *client) {
@@ -319,17 +355,12 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeClientCreate(JNIEnv *env, jobject thiz)
 }
 
 extern "C"
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_gaurav_avnc_vnc_VncClient_nativeConfigure(JNIEnv * /*env*/, jobject /*thiz*/, jlong client_ptr,
                                                    jint securityType, jboolean use_local_cursor, jint image_quality,
-                                                   jboolean use_raw_encoding) {
+                                                   jboolean use_raw_encoding, jboolean prefer_apple_account) {
     auto client = (rfbClient *) client_ptr;
-
-    // 0 means all auth types
-    if (securityType != 0) {
-        uint32_t auth[1] = {static_cast<uint32_t>(securityType)};
-        SetClientAuthSchemes(client, auth, 1);
-    }
+    if (!avncConfigureSecurity(client, securityType, prefer_apple_account)) return JNI_FALSE;
 
     if (use_local_cursor) {
         client->appData.useRemoteCursor = TRUE;
@@ -350,6 +381,7 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeConfigure(JNIEnv * /*env*/, jobject /*t
     client->format.redShift = 16;
     client->format.greenShift = 8;
     client->format.blueShift = 0;
+    return JNI_TRUE;
 }
 
 extern "C"
@@ -401,6 +433,7 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeProcessServerMessage(JNIEnv * /*env*/, 
                                                               jlong client_ptr) {
     auto client = (rfbClient *) client_ptr;
 
+    if (!appleCheckDisplay(client)) return JNI_FALSE;
     auto waitResult = WaitForMessage(client, 1000000);
 
     if (waitResult == 0) // Timeout
@@ -480,7 +513,7 @@ extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_gaurav_avnc_vnc_VncClient_nativeRefreshFrameBuffer(JNIEnv * /*env*/, jobject /*thiz*/, jlong clientPtr) {
     auto client = (rfbClient *) clientPtr;
-    return (jboolean) SendFramebufferUpdateRequest(client, 0, 0, client->width, client->height, TRUE);
+    return (jboolean) SendFramebufferUpdateRequest(client, 0, 0, client->width, client->height, !appleActive(client));
 }
 
 extern "C"
@@ -510,9 +543,15 @@ Java_com_gaurav_avnc_vnc_VncClient_nativeGetHeight(JNIEnv * /*env*/, jobject /*t
 }
 
 extern "C"
-JNIEXPORT jboolean JNICALL
-Java_com_gaurav_avnc_vnc_VncClient_nativeIsEncrypted(JNIEnv * /*env*/, jobject /*thiz*/, jlong client_ptr) {
-    return static_cast<jboolean>(((rfbClient *) client_ptr)->tlsSession ? JNI_TRUE : JNI_FALSE);
+JNIEXPORT jint JNICALL
+Java_com_gaurav_avnc_vnc_VncClient_nativeStartupDisplay(JNIEnv *, jobject, jlong client_ptr) {
+    return appleStartupDisplay((rfbClient *) client_ptr);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_gaurav_avnc_vnc_VncClient_nativeProtection(JNIEnv *, jobject, jlong client_ptr) {
+    return avncProtection((rfbClient *) client_ptr);
 }
 
 extern "C"

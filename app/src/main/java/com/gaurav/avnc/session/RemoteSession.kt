@@ -8,10 +8,12 @@
 
 package com.gaurav.avnc.session
 
+import android.os.SystemClock
 import android.util.Log
 import com.gaurav.avnc.model.ServerProfile
 import com.gaurav.avnc.util.broadcastWoLPackets
 import com.gaurav.avnc.viewmodel.service.SshClient
+import com.gaurav.avnc.vnc.UserCredential
 import com.gaurav.avnc.vnc.VncClient
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -90,37 +92,67 @@ class RemoteSession(private val observer: Observer) {
 
     private fun startConnection(profile: ServerProfile) {
         log("Preparing clients")
-        vncClient = VncClient(observer)
         sshClient = SshClient(observer)
-        configureClient(vncClient!!, profile)
-
         handleWoL(profile)
-        connect(profile, vncClient!!, sshClient!!)
-    }
-
-
-    private fun connect(profile: ServerProfile, vncClient: VncClient, sshClient: SshClient) {
         log("Connecting to server")
         observer.onConnecting()
 
-        when (profile.channelType) {
+        val client = when (profile.channelType) {
             ServerProfile.CHANNEL_TCP ->
-                vncClient.connect(profile.host, profile.port)
+                openDesktop(profile, profile.host, profile.port)
 
             ServerProfile.CHANNEL_SSH_TUNNEL ->
-                sshClient.openTunnel(profile).use {
-                    vncClient.connect(it.host, it.port)
+                sshClient!!.openTunnel(profile).use {
+                    openDesktop(profile, it.host, it.port)
                 }
 
             else -> throw IllegalStateException("Unknown Channel: ${profile.channelType}")
         }
+        if (stopRequested) return
 
-        messenger = Messenger(vncClient)
+        messenger = Messenger(client)
 
         log("Connected to server")
-        observer.onConnected(vncClient, messenger!!)
+        observer.onConnected(client, messenger!!)
 
-        messageLoop(vncClient)
+        messageLoop(client)
+    }
+
+    // Keep prompted credentials only during startup. The second connection
+    // still verifies the host key and performs a fresh login and negotiation.
+    private fun openDesktop(profile: ServerProfile, host: String, port: Int): VncClient {
+        var credentials: UserCredential? = null
+        val startupObserver = object : VncClient.Observer by observer {
+            override fun getVncCredentials() = credentials ?: observer.getVncCredentials().also {
+                credentials = it
+            }
+        }
+        fun open(security: Int): VncClient {
+            val client = VncClient(startupObserver)
+            vncClient = client
+            configureClient(client, profile, security)
+            client.connect(host, port)
+            return client
+        }
+
+        try {
+            val security = profile.securityType
+            val first = open(security)
+            val retry = awaitAppleDisplay(security,
+                                          stopped = { stopRequested },
+                                          status = first::startupDisplay,
+                                          processMessage = first::processServerMessage,
+                                          now = SystemClock::elapsedRealtime) ?: return first
+
+            // The replacement goes straight to the normal message loop. Even
+            // an intentionally black desktop can trigger at most one retry.
+            first.cleanup()
+            if (stopRequested) return first
+            log("Apple: full display still black after refresh, reconnecting once")
+            return open(retry)
+        } finally {
+            credentials = null
+        }
     }
 
     private fun messageLoop(vncClient: VncClient) {
@@ -143,9 +175,10 @@ class RemoteSession(private val observer: Observer) {
 
     /*********************************************************************************/
 
-    private fun configureClient(vncClient: VncClient, profile: ServerProfile) {
-        vncClient.configure(profile.securityType, true  /* Hardcoded to true */,
-                            profile.imageQuality, profile.useRawEncoding)
+    private fun configureClient(vncClient: VncClient, profile: ServerProfile, security: Int) {
+        vncClient.configure(security, true  /* Hardcoded to true */,
+                            profile.imageQuality, profile.useRawEncoding,
+                            preferAppleAccount = profile.username.isNotBlank() || profile.password.isEmpty())
 
         if (profile.useRepeater)
             vncClient.setupRepeater(profile.idOnRepeater)

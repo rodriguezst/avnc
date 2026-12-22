@@ -269,4 +269,20 @@
     <string name="pref_keycode_map">Keycode map</string>
     <string name="pref_touch_test">Touch test</string>
     <string name="pref_key_test">Key test</string>
+
+    <string name="apple_key_unknown">Unknown Mac Authentication key</string>
+    <string name="apple_key_changed">Mac Authentication key changed</string>
+    <string name="apple_key_confirmation">Verify the SHA-256 fingerprint for %1$s before continuing. This key will be trusted for future connections. With Mac Authentication (33), the key holder can read your password. Mac RSA+SRP (33) sends a proof instead.\n\n%2$s</string>
+    <string name="security_encrypted_srp">Encrypted Apple SRP (36)</string>
+    <string name="security_encrypted_rsa_srp">Encrypted Mac RSA+SRP (33)</string>
+    <string name="security_encrypted_mac">Encrypted Mac Authentication (33)</string>
+    <string name="security_require_tls">Require TLS encryption</string>
+    <string name="security_status">Connection security</string>
+    <string name="security_plain">The VNC session is unencrypted.</string>
+    <string name="security_login">Apple protects the password. The VNC session is unencrypted.</string>
+    <string name="security_keys">Apple protects the password and keystrokes. Pointer events, the screen and clipboard are unencrypted.</string>
+    <string name="security_input">Apple protects the password, keystrokes and ordinary pointer events. Scrolling, the screen and clipboard are unencrypted.</string>
+    <string name="security_apple_full">Apple session encryption is active (ComCryption, AES-128-CBC). The screen, clipboard and input are encrypted.</string>
+    <string name="security_full">The VNC session is encrypted.</string>
+    <string name="security_tunnel">An SSH tunnel also protects traffic up to the SSH host.</string>
 </resources>

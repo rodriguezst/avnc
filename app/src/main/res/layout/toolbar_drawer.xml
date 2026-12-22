@@ -63,6 +63,12 @@
                     app:isEnabled="@{viewModel.activeViewMode != ServerProfile.VIEW_MODE_NO_VIDEO}"
                     app:isVisible="@{viewModel.pref.viewer.toolbarShowGestureStyleToggle}" />
 
+                <ImageButton
+                    android:id="@+id/security_btn"
+                    style="@style/ImageButton"
+                    android:contentDescription="@string/security_status"
+                    android:src="@drawable/ic_shield" />
+
                 <ToggleButton
                     android:id="@+id/zoom_options_toggle"
                     style="@style/ToolbarFlyoutToggle"

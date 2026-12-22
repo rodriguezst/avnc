@@ -21,6 +21,7 @@ import android.widget.Toast
 import android.widget.ToggleButton
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -30,6 +31,7 @@ import androidx.core.view.marginTop
 import androidx.drawerlayout.widget.DrawerLayout
 import com.gaurav.avnc.R
 import com.gaurav.avnc.model.ServerProfile
+import com.gaurav.avnc.vnc.VncClient.Protection
 
 /**
  *
@@ -68,6 +70,7 @@ class Toolbar(private val activity: VncActivity) {
     private val flyouts = mutableMapOf<ToggleButton, View>()
 
     fun initialize() {
+        binding.securityBtn.setOnClickListener { showSecurity(); close() }
         binding.keyboardBtn.setOnClickListener { activity.showKeyboard(); close() }
         binding.zoomOptionsToggle.setOnLongClickListener { resetZoomToDefault(); close(); true }
         binding.zoomResetBtn.setOnClickListener { resetZoomToDefault(); close() }
@@ -89,6 +92,27 @@ class Toolbar(private val activity: VncActivity) {
         setupGestureStyleSelection()
         setupGestureExclusionRect()
         setupDrawerCloseOnScrimSwipe()
+    }
+
+    private fun showSecurity() {
+        val description = when (viewModel.client?.protection() ?: return) {
+            Protection.None -> R.string.security_plain
+            Protection.AppleLogin -> R.string.security_login
+            Protection.AppleKeyboard -> R.string.security_keys
+            Protection.AppleInput -> R.string.security_input
+            Protection.AppleFull -> R.string.security_apple_full
+            Protection.Full -> R.string.security_full
+        }
+        val message = buildString {
+            append(activity.getString(description))
+            if (viewModel.profile.channelType == ServerProfile.CHANNEL_SSH_TUNNEL)
+                append("\n\n").append(activity.getString(R.string.security_tunnel))
+        }
+        AlertDialog.Builder(activity)
+                .setTitle(R.string.security_status)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
     }
 
     fun open() {

@@ -43,6 +43,23 @@ private fun bytesToHex(bytes: ByteArray): String {
 
 private fun getTrustedCertsDir(context: Context) = File(context.filesDir, "trusted_certs")
 
+// A Type 33 RSA key carries no certificate chain. Bind the approved key to
+// this endpoint, and include it when the user clears trusted certificates.
+fun verifyAppleServerKey(context: Context, host: String, port: Int, der: ByteArray,
+                         confirm: (fingerprint: String, changed: Boolean) -> Boolean): Boolean {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val endpoint = bytesToHex(digest.digest("$host:$port".toByteArray()))
+    val fingerprint = bytesToHex(digest.digest(der))
+    val pin = File(getTrustedCertsDir(context), "apple-$endpoint")
+    val known = runCatching { if (pin.exists()) pin.readText() else null }.getOrElse { return false }
+    if (known == fingerprint) return true
+    if (!confirm(fingerprint.chunked(4).joinToString(" "), known != null)) return false
+    return runCatching {
+        pin.parentFile?.mkdirs()
+        pin.writeText(fingerprint)
+    }.isSuccess
+}
+
 private fun getFileForTrustedCertificate(context: Context, certificate: Certificate): File {
     val certDigest = MessageDigest.getInstance("SHA1").digest(certificate.encoded)
     val certFileName = bytesToHex(certDigest)
